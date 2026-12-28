@@ -1,17 +1,17 @@
 // answers a one-shot mdns query to the querier's own port, as RFC 6762 §6.7 asks: windows' own responder answers it
 // only by multicast, which such a querier never hears
 //
-// and mends windows' own lookups of other hosts. an address it was given in an additional section, as a mac gives it,
-// windows stores in a form that fails every lookup of that type (WSANO_RECOVERY) until the ttl is out. it takes the first
-// answer it hears, so one from here, with the address in the answer section, comes before the network's. a name not
-// heard before is answered by the network, so windows is made to ask for it again
-use crate::heard::{Again, Heard};
+// and, given an address to listen on, answers plain dns for the names of others. windows' own mdns stores an address
+// from an additional section, where a mac puts it, in a form that fails every lookup of that type until the ttl is out,
+// even after a good answer, so its lookups have to go around it
+use crate::plain::{self, Server};
+use crate::resolve::Resolver;
 use crate::{addr, dns};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,17 +21,87 @@ const GROUP_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
 // interfaces come and go (dhcp, vpns, a cable): their groups are joined again this often
 const REJOIN: Duration = Duration::from_secs(30);
 
-pub fn run() {
-    let heard = Mutex::new(Heard::default());
+pub fn run(listen: Option<&str>) -> io::Result<()> {
+    let resolver = Arc::new(Resolver::default());
+    let server = listen.map(Server::bind).transpose()?;
     thread::scope(|s| {
-        let v4 = s.spawn(|| serve(Family::V4, &heard));
-        let v6 = s.spawn(|| serve(Family::V6, &heard));
+        let v4 = s.spawn(|| serve(Family::V4, &resolver));
+        let v6 = s.spawn(|| serve(Family::V6, &resolver));
+        if let Some(server) = server {
+            let resolver = Arc::clone(&resolver);
+            if let Err(e) = server.run(move |packet| reply(packet, &resolver)) {
+                eprintln!("herald: respond: dns: {e}");
+            }
+        }
         for (family, handle) in [("v4", v4), ("v6", v6)] {
             if let Ok(Err(e)) = handle.join() {
                 eprintln!("herald: respond: {family}: {e}");
             }
         }
-    });
+        Ok(())
+    })
+}
+
+fn reply(packet: &[u8], resolver: &Resolver) -> Option<Vec<u8>> {
+    let rtypes = [dns::TYPE_A, dns::TYPE_AAAA];
+    plain::reply(packet, "local", &rtypes, |name, rtype| {
+        let (ifaces, v6) = (addr::ifaces(), rtype == dns::TYPE_AAAA);
+        let found = if name == host() {
+            let mut own = addr::all(&ifaces);
+            own.retain(|ip| ip.is_ipv6() == v6);
+            Some(own)
+        } else {
+            let on: Vec<u32> = ifaces.iter().map(|i| i.index).collect();
+            resolver.lookup(name, v6, &on, || ask(&ifaces, name))
+        };
+        // plain::reply shortens it
+        Ok(found.map(|found| found.into_iter().map(|ip| (ip, u32::MAX)).collect()))
+    })
+}
+
+// over both families: systemd-resolved gives only the addresses of the one it was asked over
+fn ask(ifaces: &[addr::Iface], name: &str) {
+    let question = dns::ask_group(name);
+    for i in ifaces {
+        if let Some(&(ip, _)) = i.v4.first() {
+            let _ = ask_v4(ip, &question);
+        }
+        if !i.v6.is_empty() {
+            let _ = ask_v6(i.index, &question);
+        }
+    }
+}
+
+// from 5353, so the answer is multicast and serve hears it
+fn ask_v4(ip: Ipv4Addr, question: &[u8]) -> io::Result<()> {
+    let socket = shared(Domain::IPV4)?;
+    socket.bind(&SocketAddrV4::new(ip, PORT).into())?;
+    socket.set_multicast_if_v4(&ip)?;
+    socket.set_multicast_ttl_v4(255)?;
+    socket.send_to(question, &SocketAddrV4::new(GROUP_V4, PORT).into())?;
+    Ok(())
+}
+
+fn ask_v6(index: u32, question: &[u8]) -> io::Result<()> {
+    let socket = shared(Domain::IPV6)?;
+    socket.set_only_v6(true)?;
+    socket.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, PORT, 0, 0).into())?;
+    socket.set_multicast_if_v6(index)?;
+    socket.set_multicast_hops_v6(255)?;
+    socket.send_to(
+        question,
+        &SocketAddrV6::new(GROUP_V6, PORT, 0, index).into(),
+    )?;
+    Ok(())
+}
+
+// the os responder holds 5353 too
+fn shared(domain: Domain) -> io::Result<Socket> {
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    Ok(socket)
 }
 
 #[derive(Clone, Copy)]
@@ -51,11 +121,7 @@ fn bind(family: Family) -> io::Result<Socket> {
             SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, PORT, 0, 0).into(),
         ),
     };
-    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    // the os responder holds 5353 too
-    socket.set_reuse_address(true)?;
-    #[cfg(unix)]
-    socket.set_reuse_port(true)?;
+    let socket = shared(domain)?;
     if let Family::V6 = family {
         socket.set_only_v6(true)?;
     }
@@ -78,7 +144,7 @@ fn join(socket: &Socket, family: Family, ifaces: &[addr::Iface]) {
     }
 }
 
-fn serve(family: Family, heard: &Mutex<Heard>) -> io::Result<()> {
+fn serve(family: Family, resolver: &Resolver) -> io::Result<()> {
     let socket = bind(family)?;
     let host = host();
     let mut ifaces = addr::ifaces();
@@ -111,8 +177,10 @@ fn serve(family: Family, heard: &Mutex<Heard>) -> io::Result<()> {
         // SAFETY: recv_from wrote the first len bytes
         let packet = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
         if port == PORT {
-            if let Some(iface) = addr::on(&ifaces, ip, scope) {
-                overhear(packet, iface, ip, &host, heard);
+            if let Some(iface) = addr::on(&ifaces, ip, scope)
+                && let Some(response) = dns::parse_response(packet)
+            {
+                resolver.learn(iface.index, &response);
             }
             continue;
         }
@@ -124,70 +192,6 @@ fn serve(family: Family, heard: &Mutex<Heard>) -> io::Result<()> {
             let _ = socket.send_to(&reply, &from);
         }
     }
-}
-
-fn overhear(packet: &[u8], iface: &addr::Iface, from: IpAddr, host: &str, heard: &Mutex<Heard>) {
-    let mut heard = heard.lock().unwrap_or_else(PoisonError::into_inner);
-    let now = Instant::now();
-    if !addr::is_own(iface, from) {
-        if let Some(response) = dns::parse_response(packet) {
-            for again in heard.learn(iface.index, &response, host, now) {
-                // waits for an answer, which this thread is to give
-                thread::spawn(move || look_up(&again));
-            }
-        }
-        return;
-    }
-    // windows asks over v6 too, and one answer is enough
-    if let IpAddr::V4(ip) = from
-        && let Some(query) = dns::parse(packet)
-        && let Some(answer) = heard.answer(iface.index, &query, now)
-    {
-        let _ = tell_this_host(ip, &answer);
-    }
-}
-
-// a lookup past windows' cache puts what it finds in the cache
-#[cfg(windows)]
-fn look_up(again: &Again) {
-    use windows_sys::Win32::NetworkManagement::Dns::{
-        DNS_QUERY_BYPASS_CACHE, DnsFree, DnsFreeRecordList, DnsQuery_W,
-    };
-    let name: Vec<u16> = again.name.encode_utf16().chain([0]).collect();
-    for &rtype in &again.rtypes {
-        let mut records = std::ptr::null_mut();
-        // SAFETY: name ends in a nul and outlives the call, and the records it gives are freed once
-        unsafe {
-            DnsQuery_W(
-                name.as_ptr(),
-                rtype,
-                DNS_QUERY_BYPASS_CACHE,
-                std::ptr::null_mut(),
-                &mut records,
-                std::ptr::null_mut(),
-            );
-            if !records.is_null() {
-                DnsFree(records.cast(), DnsFreeRecordList);
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn look_up(_: &Again) {}
-
-// a ttl of 0 keeps it off the network, where these names are other hosts' to answer for
-fn tell_this_host(ip: Ipv4Addr, packet: &[u8]) -> io::Result<()> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_reuse_address(true)?;
-    #[cfg(unix)]
-    socket.set_reuse_port(true)?;
-    socket.bind(&SocketAddrV4::new(ip, PORT).into())?;
-    socket.set_multicast_if_v4(&ip)?;
-    socket.set_multicast_ttl_v4(0)?;
-    socket.set_multicast_loop_v4(true)?;
-    socket.send_to(packet, &SocketAddrV4::new(GROUP_V4, PORT).into())?;
-    Ok(())
 }
 
 fn source(from: &SockAddr) -> Option<(IpAddr, u16, u32)> {

@@ -42,14 +42,30 @@ pub fn answers(ifaces: &[Iface], from: IpAddr, scope: u32) -> (Vec<Ipv4Addr>, Ve
     let Some(on) = on(ifaces, from, scope) else {
         return (Vec::new(), Vec::new());
     };
-    let v4 = on.v4.iter().map(|&(ip, _)| ip).collect();
-    let v6 = on
-        .v6
-        .iter()
-        .map(|&(ip, _)| ip)
-        .filter(|ip| !ip.is_unicast_link_local())
-        .collect();
-    (v4, v6)
+    let (v4, v6) = usable(on);
+    (v4.collect(), v6.collect())
+}
+
+fn usable(
+    i: &Iface,
+) -> (
+    impl Iterator<Item = Ipv4Addr>,
+    impl Iterator<Item = Ipv6Addr>,
+) {
+    let v6 = i.v6.iter().map(|&(ip, _)| ip);
+    (
+        i.v4.iter().map(|&(ip, _)| ip),
+        v6.filter(|ip| !ip.is_unicast_link_local()),
+    )
+}
+
+/// Every address of this host, less its link-local v6 ones.
+pub fn all(ifaces: &[Iface]) -> Vec<IpAddr> {
+    let of = |i| {
+        let (v4, v6) = usable(i);
+        v4.map(IpAddr::from).chain(v6.map(IpAddr::from))
+    };
+    ifaces.iter().flat_map(of).collect()
 }
 
 /// The interface `from` is on.
@@ -65,14 +81,6 @@ pub fn on(ifaces: &[Iface], from: IpAddr, scope: u32) -> Option<&Iface> {
                 .any(|&(net, len)| within(ip.to_bits(), net.to_bits(), len, 128))
         }
     })
-}
-
-/// Whether `ip` is an address of this interface.
-pub fn is_own(iface: &Iface, ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => iface.v4.iter().any(|&(own, _)| own == ip),
-        IpAddr::V6(ip) => iface.v6.iter().any(|&(own, _)| own == ip),
-    }
 }
 
 fn within<T>(ip: T, net: T, len: u8, bits: u32) -> bool

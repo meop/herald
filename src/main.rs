@@ -5,8 +5,10 @@ mod addr;
 mod dns;
 mod gateway;
 mod heard;
+mod plain;
 #[cfg(unix)]
 mod reflect;
+mod resolve;
 mod respond;
 
 use std::process::ExitCode;
@@ -14,8 +16,8 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage: herald <job>
 
-  respond                       answer one-shot mdns queries for this host's name, and this host's own for the names
-                                of others it has heard (windows)
+  respond [<listen>]            answer one-shot mdns queries for this host's name, and, given an address, plain dns
+                                there for the .local names of others
   reflect <outside> <inside>... carry address questions for .local names from the networks behind this host's
                                 nat, by interface, out to the one it is on, and their answers back in
   gateway <listen> <domain> <interface>
@@ -34,8 +36,10 @@ fn main() -> ExitCode {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["respond"] => {
-            respond::run();
+        ["respond"] | ["respond", _] => {
+            if let Err(e) = respond::run(args.get(1).map(String::as_str)) {
+                eprintln!("herald: respond: {e}");
+            }
             ExitCode::FAILURE
         }
         ["reflect", _, _, ..] => reflect(&args[1..]),

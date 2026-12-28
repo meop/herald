@@ -1,159 +1,35 @@
 // answers plain dns for <host>.<domain> with the address <host>.local has on an interface's network, for clients that
 // cannot ask mdns there
 
+use crate::plain::{self, Server};
 use crate::{addr, dns};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::hash::{BuildHasher, RandomState};
-use std::io::{self, Read, Write};
+use std::io;
 use std::mem::MaybeUninit;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 5353;
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 // RFC 6762 §6.7: about as long as a one-shot resolver waits
 const WAIT: Duration = Duration::from_secs(1);
-// a network's addresses come from dhcp, so a client asks again soon
-const TTL: u32 = 10;
-const TCP_IDLE: Duration = Duration::from_secs(10);
-// queries answered at once, each a thread asking mdns for up to WAIT; one past these is dropped, and its client asks
-// again
-const LOOKUPS: usize = 64;
-const CONNECTIONS: usize = 16;
-
-// a place among at most `max` taken at once, given back when dropped
-struct Slot(&'static AtomicUsize);
-
-impl Slot {
-    fn take(count: &'static AtomicUsize, max: usize) -> Option<Slot> {
-        count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < max).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Slot(count))
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-static LOOKING: AtomicUsize = AtomicUsize::new(0);
-static CONNECTED: AtomicUsize = AtomicUsize::new(0);
 
 pub fn run(listen: &str, domain: &str, iface: &str) -> io::Result<()> {
-    let udp = Arc::new(UdpSocket::bind(listen)?);
-    let tcp = TcpListener::bind(listen)?;
-    let at: Arc<(String, String)> = Arc::new((domain.to_string(), iface.to_string()));
-    let tcp_at = Arc::clone(&at);
-    thread::spawn(move || {
-        for stream in tcp.incoming().flatten() {
-            let Some(slot) = Slot::take(&CONNECTED, CONNECTIONS) else {
-                continue;
-            };
-            let at = Arc::clone(&tcp_at);
-            thread::spawn(move || {
-                let _ = serve_tcp(stream, &at.0, &at.1);
-                drop(slot);
-            });
-        }
-    });
-    let mut buf = [0u8; 4096];
-    loop {
-        let (len, from) = match udp.recv_from(&mut buf) {
-            Ok(got) => got,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            // windows reports an earlier send's icmp port unreachable on the next receive
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
-            Err(e) => return Err(e),
-        };
-        let Some(slot) = Slot::take(&LOOKING, LOOKUPS) else {
-            continue;
-        };
-        let packet = buf[..len].to_vec();
-        let (udp, at) = (Arc::clone(&udp), Arc::clone(&at));
-        thread::spawn(move || {
-            if let Some(out) = reply(&packet, &at.0, |host| lookup(host, &at.1)) {
-                let _ = udp.send_to(&out, from);
-            }
-            drop(slot);
-        });
-    }
+    let (domain, iface) = (domain.to_string(), iface.to_string());
+    Server::bind(listen)?.run(move |packet| reply(packet, &domain, |host| lookup(host, &iface)))
 }
 
-fn serve_tcp(mut stream: TcpStream, domain: &str, iface: &str) -> io::Result<()> {
-    stream.set_read_timeout(Some(TCP_IDLE))?;
-    stream.set_write_timeout(Some(TCP_IDLE))?;
-    loop {
-        let mut len = [0u8; 2];
-        stream.read_exact(&mut len)?;
-        let mut packet = vec![0u8; u16::from_be_bytes(len) as usize];
-        stream.read_exact(&mut packet)?;
-        let Some(out) = reply(&packet, domain, |host| lookup(host, iface)) else {
-            return Ok(());
-        };
-        stream.write_all(&(out.len() as u16).to_be_bytes())?;
-        stream.write_all(&out)?;
-    }
-}
-
-/// The reply to a plain dns query, with `lookup` asking mdns for a host's addresses; none for what is not a query.
-pub fn reply(
+// only ipv4: the peers have no other addresses on the tunnel
+fn reply(
     packet: &[u8],
     domain: &str,
     lookup: impl Fn(&str) -> io::Result<Vec<(Ipv4Addr, u32)>>,
 ) -> Option<Vec<u8>> {
-    let query = dns::parse(packet)?;
-    let [q] = &query.questions[..] else {
-        return Some(dns::answer(&query, dns::FORMERR, &[]));
-    };
-    let domain: Vec<&str> = domain.trim_end_matches('.').split('.').collect();
-    let host = match &q.labels[..] {
-        [host, rest @ ..]
-            if rest.len() == domain.len()
-                && rest
-                    .iter()
-                    .zip(&domain)
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                && is_label(host)
-                && q.qclass == 1 =>
-        {
-            host
-        }
-        _ => return Some(dns::answer(&query, dns::REFUSED, &[])),
-    };
-    // the peers have only ipv4 addresses on the tunnel
-    if q.qtype != dns::TYPE_A {
-        return Some(dns::answer(&query, dns::NOERROR, &[]));
-    }
-    let out = match lookup(&host.to_ascii_lowercase()) {
-        Ok(found) if found.is_empty() => dns::answer(&query, dns::NXDOMAIN, &[]),
-        Ok(found) => {
-            let found: Vec<_> = found
-                .into_iter()
-                .map(|(ip, ttl)| (ip, ttl.min(TTL)))
-                .collect();
-            dns::answer(&query, dns::NOERROR, &found)
-        }
-        Err(_) => dns::answer(&query, dns::SERVFAIL, &[]),
-    };
-    Some(out)
-}
-
-// a hostname's label, as RFC 1123 has it
-fn is_label(label: &str) -> bool {
-    (1..=63).contains(&label.len())
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && !label.starts_with('-')
-        && !label.ends_with('-')
+    plain::reply(packet, domain, &[dns::TYPE_A], |host, _| {
+        let found = lookup(host)?.into_iter().map(|(ip, ttl)| (ip.into(), ttl));
+        Ok(Some(found.collect::<Vec<_>>()).filter(|found| !found.is_empty()))
+    })
 }
 
 // from a port of its own, as a one-shot resolver asks
@@ -341,18 +217,6 @@ mod tests {
             .unwrap();
             assert_eq!(rcode(&out), dns::REFUSED, "{name}");
         }
-    }
-
-    #[test]
-    fn gives_up_a_slot_when_done_and_none_past_the_limit() {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let a = Slot::take(&COUNT, 2).unwrap();
-        let b = Slot::take(&COUNT, 2).unwrap();
-        assert!(Slot::take(&COUNT, 2).is_none());
-        drop(a);
-        assert!(Slot::take(&COUNT, 2).is_some());
-        drop(b);
-        assert_eq!(COUNT.load(Ordering::Acquire), 0);
     }
 
     #[test]

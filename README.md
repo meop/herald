@@ -28,21 +28,32 @@ another host is left to Windows.
 ### Finding others
 
 An mDNS answer may give one address of a host as the answer and its others as additional records. Macs do so. Windows
-then fails every lookup of the additional type (`WSANO_RECOVERY`, 11003) until the record's time is up, 75 minutes for a
-Mac, and `ipconfig /flushdns` does not help for long.
+then fails lookups of the additional type (`WSANO_RECOVERY`, 11003) until the record's time is up, 75 minutes for a Mac,
+and `ipconfig /flushdns` does not help for long.
 
-`herald respond` keeps the addresses other hosts give for their `.local` names, for as long as they say to, and answers
-this host's own questions with them before the network does, in the form Windows takes. A name it has not heard yet is
-answered by the network, so when that answer has additional addresses, it makes Windows look the name up once more. That
-first lookup can still fail for one type of address; asked for both types, Windows finds at least one.
+Given an address to listen on, `herald respond` answers plain DNS there for `<host>.local`, so that Windows need not use
+its own mDNS for them:
 
-These answers never leave the host (they are sent with a TTL of 0), and only repeat what a host said of itself.
+```powershell
+herald respond 127.0.0.53:53
+Add-DnsClientNrptRule -Namespace .local -NameServers 127.0.0.53   # once, as an administrator
+```
+
+With that rule Windows sends every lookup of a `.local` name to herald and asks the network nothing itself. There is no
+fallback: while herald is not running, those lookups fail.
+
+It answers with the addresses hosts gave for their names, for as long as they said to keep them, and asks the network
+for a name it has not heard, over IPv4 and IPv6.
+
+- `A` and `AAAA` for a host: its addresses, kept at most 10 seconds, without link-local ones. `NXDOMAIN` when nothing
+  answers within 1.5 seconds, and an empty answer when the host has no address of that type.
+- Any other type for a host: an empty answer.
+- Any other name: `REFUSED`.
 
 ### Running it
 
-It takes no options and prints nothing. It listens on UDP 5353, IPv4 and IPv6, alongside Windows' own responder, and
-joins the mDNS group on every interface that is up, again every 30 seconds as interfaces change. The host's name is its
-hostname's first label.
+It listens on UDP 5353, IPv4 and IPv6, alongside Windows' own responder, and joins the mDNS group on every interface
+that is up, again every 30 seconds as interfaces change. The host's name is its hostname's first label.
 
 Start it at logon or boot, and let it in through the firewall on 5353/udp.
 

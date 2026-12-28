@@ -1,7 +1,7 @@
 //! Legacy one-shot queries and their RFC 6762 §6.7 replies, queries and responses carried between networks, and
 //! plain dns replies.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
@@ -14,7 +14,6 @@ pub const NXDOMAIN: u16 = 3;
 pub const REFUSED: u16 = 5;
 // §6.7: a legacy resolver caches what it is given, so the reply's records live no longer than this
 const LEGACY_TTL: u32 = 10;
-const CACHE_FLUSH: u16 = 0x8000;
 
 #[derive(Debug, PartialEq)]
 pub struct Question {
@@ -38,7 +37,6 @@ pub struct Record {
     // without its top bit, which is mdns's cache-flush
     pub rclass: u16,
     pub flush: bool,
-    pub additional: bool,
     pub ttl: u32,
     pub data: Vec<u8>,
 }
@@ -90,7 +88,7 @@ pub fn parse_response(packet: &[u8]) -> Option<Response> {
         at = read_name(packet, at)?.1 + 4;
     }
     let mut records = Vec::new();
-    for i in 0..count(6) + count(8) + count(10) {
+    for _ in 0..count(6) + count(8) + count(10) {
         let (labels, next) = read_name(packet, at)?;
         let fixed = packet.get(next..next + 10)?;
         let len = u16::from_be_bytes([fixed[8], fixed[9]]) as usize;
@@ -99,7 +97,6 @@ pub fn parse_response(packet: &[u8]) -> Option<Response> {
             rtype: u16::from_be_bytes([fixed[0], fixed[1]]),
             rclass: u16::from_be_bytes([fixed[2], fixed[3]]) & 0x7fff,
             flush: fixed[2] & 0x80 != 0,
-            additional: i >= count(6) + count(8),
             ttl: u32::from_be_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]),
             data: packet.get(next + 10..next + 10 + len)?.to_vec(),
         });
@@ -224,55 +221,30 @@ pub fn carried_query(packet: &[u8]) -> Option<(Vec<u8>, Vec<String>)> {
     Some((out, names))
 }
 
-/// The host `.local` names whose addresses `query` asks for.
-pub fn hosts_asked(query: &Query) -> Vec<String> {
-    let address = |q: &&Question| matches!(q.qtype, TYPE_A | TYPE_AAAA | TYPE_ANY);
-    let questions = query.questions.iter().filter(address);
-    questions.filter_map(|q| host_name(&q.labels)).collect()
-}
-
-/// The host whose `.local` name this record gives an address for. A link-local v6 address is not taken for one: it
-/// means nothing without the interface it was heard on.
-pub fn address_of(r: &Record) -> Option<String> {
-    let address = match r.rtype {
-        TYPE_A => r.data.len() == 4,
-        TYPE_AAAA => <[u8; 16]>::try_from(r.data.as_slice())
-            .is_ok_and(|a| !Ipv6Addr::from(a).is_unicast_link_local()),
-        _ => false,
+/// The host whose `.local` name this record gives an address for, and the address. A link-local v6 address is not taken
+/// for one: it means nothing without the interface it was heard on.
+pub fn address_of(r: &Record) -> Option<(String, IpAddr)> {
+    let data = r.data.as_slice();
+    let ip = match r.rtype {
+        TYPE_A => IpAddr::from(<[u8; 4]>::try_from(data).ok()?),
+        TYPE_AAAA => IpAddr::from(<[u8; 16]>::try_from(data).ok()?),
+        _ => return None,
     };
-    host_name(&r.labels).filter(|_| address && r.rclass == CLASS_IN)
-}
-
-/// A multicast answer to `query` with the addresses `of` a host name that it asks for, all in the answer section.
-pub fn repeated(query: &Query, of: impl Fn(&str) -> Vec<(u16, Vec<u8>)>) -> Option<Vec<u8>> {
-    let mut answers: Vec<(&Question, u16, Vec<u8>)> = Vec::new();
-    for q in &query.questions {
-        let Some(name) = host_name(&q.labels).filter(|_| q.qclass & 0x7fff == CLASS_IN) else {
-            continue;
-        };
-        for (rtype, data) in of(&name) {
-            if q.qtype == rtype || q.qtype == TYPE_ANY {
-                answers.push((q, rtype, data));
-            }
-        }
-    }
-    if answers.is_empty() {
+    if matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()) || r.rclass != CLASS_IN {
         return None;
     }
-    let mut out = Vec::with_capacity(512);
-    // id 0, a response, authoritative (RFC 6762 §18)
-    out.extend([0, 0, 0x84, 0, 0, 0]);
-    out.extend((answers.len() as u16).to_be_bytes());
-    out.extend([0, 0, 0, 0]);
-    for (q, rtype, data) in answers {
-        write_name(&mut out, &q.labels);
+    Some((host_name(&r.labels)?, ip))
+}
+
+/// A multicast question for every address of `host`.local (RFC 6762 §5.2).
+pub fn ask_group(host: &str) -> Vec<u8> {
+    let mut out = vec![0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0];
+    for rtype in [TYPE_A, TYPE_AAAA] {
+        write_name(&mut out, &[host.to_string(), "local".to_string()]);
         out.extend(rtype.to_be_bytes());
-        out.extend((CLASS_IN | CACHE_FLUSH).to_be_bytes());
-        out.extend(LEGACY_TTL.to_be_bytes());
-        out.extend((data.len() as u16).to_be_bytes());
-        out.extend(data);
+        out.extend(CLASS_IN.to_be_bytes());
     }
-    Some(out)
+    out
 }
 
 // reflect's, which is unix only
@@ -283,7 +255,7 @@ pub fn carried_answer(packet: &[u8]) -> Option<(Vec<u8>, Vec<String>)> {
     let mut names = Vec::new();
     let mut records = Vec::new();
     for r in parse_response(packet)?.records {
-        let Some(name) = address_of(&r) else {
+        let Some((name, _)) = address_of(&r) else {
             continue;
         };
         if !names.contains(&name) {
@@ -337,7 +309,7 @@ pub fn addresses(response: &Response, host: &str) -> Vec<(Ipv4Addr, u32)> {
 }
 
 /// A plain dns reply to `query`, its question repeated, with `rcode` and the addresses given for its name.
-pub fn answer(query: &Query, rcode: u16, addresses: &[(Ipv4Addr, u32)]) -> Vec<u8> {
+pub fn answer(query: &Query, rcode: u16, addresses: &[(IpAddr, u32)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(512);
     out.extend(query.id.to_be_bytes());
     // a response, authoritative, no recursion available
@@ -354,18 +326,20 @@ pub fn answer(query: &Query, rcode: u16, addresses: &[(Ipv4Addr, u32)]) -> Vec<u
         out.extend(q.qclass.to_be_bytes());
         for (ip, ttl) in addresses {
             write_name(&mut out, &q.labels);
-            out.extend(TYPE_A.to_be_bytes());
+            let (rtype, data) = match ip {
+                IpAddr::V4(ip) => (TYPE_A, ip.octets().to_vec()),
+                IpAddr::V6(ip) => (TYPE_AAAA, ip.octets().to_vec()),
+            };
+            out.extend(rtype.to_be_bytes());
             out.extend(CLASS_IN.to_be_bytes());
             out.extend(ttl.to_be_bytes());
-            out.extend(4u16.to_be_bytes());
-            out.extend(ip.octets());
+            out.extend((data.len() as u16).to_be_bytes());
+            out.extend(data);
         }
     }
     out
 }
 
-// reflect's, which is unix only
-#[cfg_attr(not(unix), allow(dead_code))]
 // a host's .local name, in lower case
 fn host_name(labels: &[String]) -> Option<String> {
     match labels {
