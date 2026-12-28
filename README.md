@@ -5,13 +5,16 @@ job is a subcommand; a host runs the one it needs.
 
 | job       | for                                                                             | runs on      |
 | --------- | ------------------------------------------------------------------------------- | ------------ |
-| `respond` | one-shot resolvers asking a Windows host for its own `.local` name              | Windows      |
+| `respond` | a Windows host: others finding its `.local` name, and it finding theirs         | Windows      |
 | `reflect` | guests behind a host's NAT, asking for the `.local` names of the LAN            | macOS, Linux |
 | `gateway` | clients that ask only plain DNS, such as WireGuard peers, for a network's hosts | any          |
 
 ## respond
 
-Answers one-shot mDNS queries for a Windows host's `.local` name, so simple resolvers, such as Android's, can find it.
+Fills two gaps in Windows' mDNS: simple resolvers, such as Android's, can't find a Windows host's `.local` name, and
+Windows can't reliably look up a Mac's.
+
+### Being found
 
 A one-shot resolver, such as the one in Termius on a phone, sends its question for `glass.local` to the mDNS group from
 a port of its own and waits there for a plain DNS reply. RFC 6762 §6.7 says the responder answers it there, by unicast.
@@ -19,8 +22,23 @@ Windows' own responder answers it only to the multicast group on port 5353, whic
 can't be found. Avahi, systemd-resolved and Apple's mDNSResponder already answer it.
 
 `herald respond` answers just those queries: an `A`, `AAAA` or `ANY` question for this host's name, from any port but
-5353, answered to that port with the addresses of the interface the question came in on. Everything else, including
-every full mDNS query, is left to Windows.
+5353, answered to that port with the addresses of the interface the question came in on. Every full mDNS query from
+another host is left to Windows.
+
+### Finding others
+
+An mDNS answer may give one address of a host as the answer and its others as additional records. Macs do so. Windows
+then fails every lookup of the additional type (`WSANO_RECOVERY`, 11003) until the record's time is up, 75 minutes for a
+Mac, and `ipconfig /flushdns` does not help for long.
+
+`herald respond` keeps the addresses other hosts give for their `.local` names, for as long as they say to, and answers
+this host's own questions with them before the network does, in the form Windows takes. A name it has not heard yet is
+answered by the network, so when that answer has additional addresses, it makes Windows look the name up once more. That
+first lookup can still fail for one type of address; asked for both types, Windows finds at least one.
+
+These answers never leave the host (they are sent with a TTL of 0), and only repeat what a host said of itself.
+
+### Running it
 
 It takes no options and prints nothing. It listens on UDP 5353, IPv4 and IPv6, alongside Windows' own responder, and
 joins the mDNS group on every interface that is up, again every 30 seconds as interfaces change. The host's name is its

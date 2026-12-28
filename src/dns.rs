@@ -14,6 +14,7 @@ pub const NXDOMAIN: u16 = 3;
 pub const REFUSED: u16 = 5;
 // §6.7: a legacy resolver caches what it is given, so the reply's records live no longer than this
 const LEGACY_TTL: u32 = 10;
+const CACHE_FLUSH: u16 = 0x8000;
 
 #[derive(Debug, PartialEq)]
 pub struct Question {
@@ -34,8 +35,10 @@ pub struct Query {
 pub struct Record {
     pub labels: Vec<String>,
     pub rtype: u16,
-    // without mdns's cache-flush bit, the top one
+    // without its top bit, which is mdns's cache-flush
     pub rclass: u16,
+    pub flush: bool,
+    pub additional: bool,
     pub ttl: u32,
     pub data: Vec<u8>,
 }
@@ -87,7 +90,7 @@ pub fn parse_response(packet: &[u8]) -> Option<Response> {
         at = read_name(packet, at)?.1 + 4;
     }
     let mut records = Vec::new();
-    for _ in 0..count(6) + count(8) + count(10) {
+    for i in 0..count(6) + count(8) + count(10) {
         let (labels, next) = read_name(packet, at)?;
         let fixed = packet.get(next..next + 10)?;
         let len = u16::from_be_bytes([fixed[8], fixed[9]]) as usize;
@@ -95,6 +98,8 @@ pub fn parse_response(packet: &[u8]) -> Option<Response> {
             labels,
             rtype: u16::from_be_bytes([fixed[0], fixed[1]]),
             rclass: u16::from_be_bytes([fixed[2], fixed[3]]) & 0x7fff,
+            flush: fixed[2] & 0x80 != 0,
+            additional: i >= count(6) + count(8),
             ttl: u32::from_be_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]),
             data: packet.get(next + 10..next + 10 + len)?.to_vec(),
         });
@@ -219,25 +224,66 @@ pub fn carried_query(packet: &[u8]) -> Option<(Vec<u8>, Vec<String>)> {
     Some((out, names))
 }
 
+/// The host `.local` names whose addresses `query` asks for.
+pub fn hosts_asked(query: &Query) -> Vec<String> {
+    let address = |q: &&Question| matches!(q.qtype, TYPE_A | TYPE_AAAA | TYPE_ANY);
+    let questions = query.questions.iter().filter(address);
+    questions.filter_map(|q| host_name(&q.labels)).collect()
+}
+
+/// The host whose `.local` name this record gives an address for. A link-local v6 address is not taken for one: it
+/// means nothing without the interface it was heard on.
+pub fn address_of(r: &Record) -> Option<String> {
+    let address = match r.rtype {
+        TYPE_A => r.data.len() == 4,
+        TYPE_AAAA => <[u8; 16]>::try_from(r.data.as_slice())
+            .is_ok_and(|a| !Ipv6Addr::from(a).is_unicast_link_local()),
+        _ => false,
+    };
+    host_name(&r.labels).filter(|_| address && r.rclass == CLASS_IN)
+}
+
+/// A multicast answer to `query` with the addresses `of` a host name that it asks for, all in the answer section.
+pub fn repeated(query: &Query, of: impl Fn(&str) -> Vec<(u16, Vec<u8>)>) -> Option<Vec<u8>> {
+    let mut answers: Vec<(&Question, u16, Vec<u8>)> = Vec::new();
+    for q in &query.questions {
+        let Some(name) = host_name(&q.labels).filter(|_| q.qclass & 0x7fff == CLASS_IN) else {
+            continue;
+        };
+        for (rtype, data) in of(&name) {
+            if q.qtype == rtype || q.qtype == TYPE_ANY {
+                answers.push((q, rtype, data));
+            }
+        }
+    }
+    if answers.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(512);
+    // id 0, a response, authoritative (RFC 6762 §18)
+    out.extend([0, 0, 0x84, 0, 0, 0]);
+    out.extend((answers.len() as u16).to_be_bytes());
+    out.extend([0, 0, 0, 0]);
+    for (q, rtype, data) in answers {
+        write_name(&mut out, &q.labels);
+        out.extend(rtype.to_be_bytes());
+        out.extend((CLASS_IN | CACHE_FLUSH).to_be_bytes());
+        out.extend(LEGACY_TTL.to_be_bytes());
+        out.extend((data.len() as u16).to_be_bytes());
+        out.extend(data);
+    }
+    Some(out)
+}
+
 // reflect's, which is unix only
 #[cfg_attr(not(unix), allow(dead_code))]
 /// A response fit to carry onto another network, and the host names it gives addresses for; none when no address
-/// record is left. A link-local v6 address names an interface of the network it was answered on, so it is left out. The
-/// cache-flush bit is cleared: a carried answer may hold only some of a name's addresses.
+/// record is left. The cache-flush bit is cleared: a carried answer may hold only some of a name's addresses.
 pub fn carried_answer(packet: &[u8]) -> Option<(Vec<u8>, Vec<String>)> {
     let mut names = Vec::new();
     let mut records = Vec::new();
     for r in parse_response(packet)?.records {
-        if r.rclass != CLASS_IN {
-            continue;
-        }
-        let keep = match r.rtype {
-            TYPE_A => r.data.len() == 4,
-            TYPE_AAAA => <[u8; 16]>::try_from(r.data.as_slice())
-                .is_ok_and(|a| !Ipv6Addr::from(a).is_unicast_link_local()),
-            _ => false,
-        };
-        let Some(name) = host_name(&r.labels).filter(|_| keep) else {
+        let Some(name) = address_of(&r) else {
             continue;
         };
         if !names.contains(&name) {

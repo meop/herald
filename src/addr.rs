@@ -39,18 +39,7 @@ pub fn ifaces() -> Vec<Iface> {
 /// The addresses to answer `from` with: the interface a link-local querier names by its scope, else the one whose
 /// network holds it. A link-local v6 address is left out, since it means nothing without the scope a reply cannot carry.
 pub fn answers(ifaces: &[Iface], from: IpAddr, scope: u32) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
-    let on = ifaces.iter().find(|i| match from {
-        IpAddr::V6(ip) if ip.is_unicast_link_local() => i.index == scope,
-        IpAddr::V4(ip) => {
-            i.v4.iter()
-                .any(|&(net, len)| within(ip.to_bits(), net.to_bits(), len, 32))
-        }
-        IpAddr::V6(ip) => {
-            i.v6.iter()
-                .any(|&(net, len)| within(ip.to_bits(), net.to_bits(), len, 128))
-        }
-    });
-    let Some(on) = on else {
+    let Some(on) = on(ifaces, from, scope) else {
         return (Vec::new(), Vec::new());
     };
     let v4 = on.v4.iter().map(|&(ip, _)| ip).collect();
@@ -61,6 +50,29 @@ pub fn answers(ifaces: &[Iface], from: IpAddr, scope: u32) -> (Vec<Ipv4Addr>, Ve
         .filter(|ip| !ip.is_unicast_link_local())
         .collect();
     (v4, v6)
+}
+
+/// The interface `from` is on.
+pub fn on(ifaces: &[Iface], from: IpAddr, scope: u32) -> Option<&Iface> {
+    ifaces.iter().find(|i| match from {
+        IpAddr::V6(ip) if ip.is_unicast_link_local() => i.index == scope,
+        IpAddr::V4(ip) => {
+            i.v4.iter()
+                .any(|&(net, len)| within(ip.to_bits(), net.to_bits(), len, 32))
+        }
+        IpAddr::V6(ip) => {
+            i.v6.iter()
+                .any(|&(net, len)| within(ip.to_bits(), net.to_bits(), len, 128))
+        }
+    })
+}
+
+/// Whether `ip` is an address of this interface.
+pub fn is_own(iface: &Iface, ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => iface.v4.iter().any(|&(own, _)| own == ip),
+        IpAddr::V6(ip) => iface.v6.iter().any(|&(own, _)| own == ip),
+    }
 }
 
 fn within<T>(ip: T, net: T, len: u8, bits: u32) -> bool

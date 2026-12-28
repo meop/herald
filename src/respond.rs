@@ -1,10 +1,17 @@
 // answers a one-shot mdns query to the querier's own port, as RFC 6762 §6.7 asks: windows' own responder answers it
 // only by multicast, which such a querier never hears
+//
+// and mends windows' own lookups of other hosts. an address it was given in an additional section, as a mac gives it,
+// windows stores in a form that fails every lookup of that type (WSANO_RECOVERY) until the ttl is out. it takes the first
+// answer it hears, so one from here, with the address in the answer section, comes before the network's. a name not
+// heard before is answered by the network, so windows is made to ask for it again
+use crate::heard::{Again, Heard};
 use crate::{addr, dns};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,13 +22,16 @@ const GROUP_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
 const REJOIN: Duration = Duration::from_secs(30);
 
 pub fn run() {
-    let v4 = thread::spawn(|| serve(Family::V4));
-    let v6 = thread::spawn(|| serve(Family::V6));
-    for (family, handle) in [("v4", v4), ("v6", v6)] {
-        if let Ok(Err(e)) = handle.join() {
-            eprintln!("herald: respond: {family}: {e}");
+    let heard = Mutex::new(Heard::default());
+    thread::scope(|s| {
+        let v4 = s.spawn(|| serve(Family::V4, &heard));
+        let v6 = s.spawn(|| serve(Family::V6, &heard));
+        for (family, handle) in [("v4", v4), ("v6", v6)] {
+            if let Ok(Err(e)) = handle.join() {
+                eprintln!("herald: respond: {family}: {e}");
+            }
         }
-    }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -68,7 +78,7 @@ fn join(socket: &Socket, family: Family, ifaces: &[addr::Iface]) {
     }
 }
 
-fn serve(family: Family) -> io::Result<()> {
+fn serve(family: Family, heard: &Mutex<Heard>) -> io::Result<()> {
     let socket = bind(family)?;
     let host = host();
     let mut ifaces = addr::ifaces();
@@ -98,11 +108,14 @@ fn serve(family: Family) -> io::Result<()> {
         let Some((ip, port, scope)) = source(&from) else {
             continue;
         };
-        if port == PORT {
-            continue;
-        }
         // SAFETY: recv_from wrote the first len bytes
         let packet = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+        if port == PORT {
+            if let Some(iface) = addr::on(&ifaces, ip, scope) {
+                overhear(packet, iface, ip, &host, heard);
+            }
+            continue;
+        }
         let Some(query) = dns::parse(packet) else {
             continue;
         };
@@ -111,6 +124,70 @@ fn serve(family: Family) -> io::Result<()> {
             let _ = socket.send_to(&reply, &from);
         }
     }
+}
+
+fn overhear(packet: &[u8], iface: &addr::Iface, from: IpAddr, host: &str, heard: &Mutex<Heard>) {
+    let mut heard = heard.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    if !addr::is_own(iface, from) {
+        if let Some(response) = dns::parse_response(packet) {
+            for again in heard.learn(iface.index, &response, host, now) {
+                // waits for an answer, which this thread is to give
+                thread::spawn(move || look_up(&again));
+            }
+        }
+        return;
+    }
+    // windows asks over v6 too, and one answer is enough
+    if let IpAddr::V4(ip) = from
+        && let Some(query) = dns::parse(packet)
+        && let Some(answer) = heard.answer(iface.index, &query, now)
+    {
+        let _ = tell_this_host(ip, &answer);
+    }
+}
+
+// a lookup past windows' cache puts what it finds in the cache
+#[cfg(windows)]
+fn look_up(again: &Again) {
+    use windows_sys::Win32::NetworkManagement::Dns::{
+        DNS_QUERY_BYPASS_CACHE, DnsFree, DnsFreeRecordList, DnsQuery_W,
+    };
+    let name: Vec<u16> = again.name.encode_utf16().chain([0]).collect();
+    for &rtype in &again.rtypes {
+        let mut records = std::ptr::null_mut();
+        // SAFETY: name ends in a nul and outlives the call, and the records it gives are freed once
+        unsafe {
+            DnsQuery_W(
+                name.as_ptr(),
+                rtype,
+                DNS_QUERY_BYPASS_CACHE,
+                std::ptr::null_mut(),
+                &mut records,
+                std::ptr::null_mut(),
+            );
+            if !records.is_null() {
+                DnsFree(records.cast(), DnsFreeRecordList);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn look_up(_: &Again) {}
+
+// a ttl of 0 keeps it off the network, where these names are other hosts' to answer for
+fn tell_this_host(ip: Ipv4Addr, packet: &[u8]) -> io::Result<()> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.bind(&SocketAddrV4::new(ip, PORT).into())?;
+    socket.set_multicast_if_v4(&ip)?;
+    socket.set_multicast_ttl_v4(0)?;
+    socket.set_multicast_loop_v4(true)?;
+    socket.send_to(packet, &SocketAddrV4::new(GROUP_V4, PORT).into())?;
+    Ok(())
 }
 
 fn source(from: &SockAddr) -> Option<(IpAddr, u16, u32)> {
