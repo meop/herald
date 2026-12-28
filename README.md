@@ -55,7 +55,15 @@ for a name it has not heard, over IPv4 and IPv6.
 It listens on UDP 5353, IPv4 and IPv6, alongside Windows' own responder, and joins the mDNS group on every interface
 that is up, again every 30 seconds as interfaces change. The host's name is its hostname's first label.
 
-Start it at logon or boot, and let it in through the firewall on 5353/udp.
+Let it in through the firewall on 5353/udp. It can run as a Windows service, which starts at boot, before anyone logs
+in, and is restarted after a crash when told to be. It needs no privilege, only to be let read `herald.exe`:
+
+```powershell
+sc.exe create herald start= auto obj= "NT SERVICE\herald" binPath= '"C:\path\to\herald.exe" respond 127.0.0.53:53'
+sc.exe failure herald reset= 60 actions= restart/1000
+icacls C:\path\to\herald.exe /grant "NT SERVICE\herald:RX"
+sc.exe start herald
+```
 
 ## reflect
 

@@ -10,6 +10,8 @@ mod plain;
 mod reflect;
 mod resolve;
 mod respond;
+#[cfg(windows)]
+mod service;
 
 use std::process::ExitCode;
 
@@ -37,10 +39,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["respond"] | ["respond", _] => {
-            if let Err(e) = respond::run(args.get(1).map(String::as_str)) {
-                eprintln!("herald: respond: {e}");
-            }
-            ExitCode::FAILURE
+            #[cfg(windows)]
+            service::run(respond);
+            respond()
         }
         ["reflect", _, _, ..] => reflect(&args[1..]),
         ["gateway", listen, domain, iface] => {
@@ -58,6 +59,13 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn respond() -> ExitCode {
+    if let Err(e) = respond::run(std::env::args().nth(2).as_deref()) {
+        eprintln!("herald: respond: {e}");
+    }
+    ExitCode::FAILURE
 }
 
 #[cfg(unix)]
